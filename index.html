@@ -88,6 +88,12 @@ tr:last-child td{border-bottom:0}
 .filters button[aria-pressed="true"]{background:var(--fg);color:var(--bg);border-color:var(--fg)}
 #reader{width:100%;border-radius:10px;overflow:hidden;background:#000}
 #reader video{width:100%!important;display:block}
+.grp{font-size:12px;font-weight:700;color:var(--accent);padding:10px 0 2px;border-top:1px solid var(--line);letter-spacing:.04em}
+.grp-b{font-size:14px;color:var(--fg);padding-top:14px}
+.list .grp + .item{border-top:0}
+.checks{display:flex;flex-wrap:wrap;gap:6px 14px}
+.checks label{flex-direction:row;align-items:center;gap:6px;color:var(--fg);min-width:0;flex:0 0 auto;font-size:14px}
+.checks input{width:auto}
 .confirm{border:1px solid var(--warn);background:var(--warn-soft);color:var(--fg);border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:10px}
 @media (max-width:420px){.grid2{grid-template-columns:1fr}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
@@ -101,7 +107,7 @@ tr:last-child td{border-bottom:0}
 <main class="wrap" id="app"><p class="muted">載入中…</p></main>
 <div class="toast" id="toast" hidden></div>
 
-<script src="config.js?v=20261109"></script>
-<script src="app.js?v=20261109"></script>
+<script src="config.js?v=20261209"></script>
+<script src="app.js?v=20261209"></script>
 </body>
 </html>

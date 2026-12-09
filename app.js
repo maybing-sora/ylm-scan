@@ -206,13 +206,13 @@ function dropLocal(id) {
 }
 function fromRow(s) {
   return { id: s["單號"], type: TYPE_BY_LABEL[s["類型"]] || "count", date: day(s["作業日期"]), poDate: day(s["進貨單日期"]), location: s["地點"], to: s["目的地"],
-    vendor: s["廠商"], memo: s["備註"], createdBy: s["建立人"], createdAt: s["建立時間"], status: s["狀態"] || "進行中", confirmedBy: s["確認人"], confirmedAt: s["確認時間"], receivedBy: s["收貨人"] || "", receivedAt: s["收貨時間"] || "" };
+    vendor: s["廠商"], memo: s["備註"], createdBy: s["建立人"], createdAt: s["建立時間"], status: s["狀態"] || "進行中", confirmedBy: s["確認人"], confirmedAt: s["確認時間"], receivedBy: s["收貨人"] || "", receivedAt: s["收貨時間"] || "", scope: s["範圍"] || "", mode: s["模式"] || "" };
 }
 async function loadRemote(id) {
   if (!API || !pin) return;
   try {
     const j = await apiGet({ a: "session", id });
-    remote[id] = { sheets: j.sheets || {}, issues: j.issues || [], book: j.book || null, breakdown: j.breakdown || null, lastCount: j.lastCount || null, doc: j.doc || null, received: j.received || null, at: nowIso() };
+    remote[id] = { sheets: j.sheets || {}, issues: j.issues || [], book: j.book || null, breakdown: j.breakdown || null, lastCount: j.lastCount || null, doc: j.doc || null, received: j.received || null, plan: j.plan || null, at: nowIso() };
     if (j.session) { const s = fromRow(j.session); if (!sessions[id] || !sessions[id]._local) sessions[id] = s; else { sessions[id].status = s.status; sessions[id].receivedAt = s.receivedAt; sessions[id].receivedBy = s.receivedBy; } }
     LS.set("remote", remote); saveLocal(); online = true;
     delete remoteErr[id];
@@ -264,6 +264,27 @@ function latestByZone(id, zone) {
   }
   return m;
 }
+// 範圍：驗收補寄單＝產品編號；盤點＝品牌
+const scopeList = s => String((s && s.scope) || "").split(/[,、\n]/).map(x => x.trim()).filter(Boolean);
+const isOpening = s => s && s.type === "count" && s.mode === "期初";
+const SAMPLE = "樣品";
+// 排序：品牌 → 產品類別 → 品名（自然排序，2.0、3.0 會排在一起）
+const natCmp = (a, b) => String(a || "").localeCompare(String(b || ""), "zh-Hant", { numeric: true });
+const prodCmp = (a, b) => natCmp(a.b, b.b) || natCmp(a.cat, b.cat) || natCmp(a.n, b.n) || natCmp(a.c, b.c);
+const sortByProd = (rows, get = r => r.p) => rows.sort((x, y) => prodCmp(get(x) || {}, get(y) || {}));
+// 依品類加小標題；跨品牌時多一層品牌標題
+function grouped(rows, rowHTML, get = r => r.p) {
+  const brands = new Set(rows.map(r => (get(r) || {}).b)), cnt = {};
+  rows.forEach(r => { const p = get(r) || {}, k = p.b + "|" + (p.cat || ""); cnt[k] = (cnt[k] || 0) + 1; });
+  let lastB = null, lastK = null, out = "";
+  rows.forEach(r => {
+    const p = get(r) || {}, k = p.b + "|" + (p.cat || "");
+    if (brands.size > 1 && p.b !== lastB) { out += `<div class="grp grp-b">${esc(p.b || "（無品牌）")}</div>`; lastB = p.b; }
+    if (k !== lastK) { out += `<div class="grp">${esc(p.cat || "未分類")}<span class="muted">　${cnt[k]} 項</span></div>`; lastK = k; }
+    out += rowHTML(r);
+  });
+  return out;
+}
 const statusLabel = s => s.type === "transfer" && s.status === "已確認" && !s.receivedAt ? "在途" : (s.status || "進行中");
 const bookOf = id => (remote[id] && remote[id].book) || null;
 // 已經從試算表讀過這張單、卻沒有帳面數：試算表的程式還是舊版
@@ -281,7 +302,8 @@ function go(v) {
   stopCamera();
   view = v; expectFilter = ""; lastHit = null; issueOpen = false; confirmAsk = false; deleteAsk = false; resultFilter = "all";
   render(); window.scrollTo(0, 0);
-  if (v.name === "session") loadRemote(v.id).then(() => { if (view.name === "session" && view.id === v.id) render(true); });
+  // 盤點單要用讀回來的帳面重畫區域選項（品牌），所以整頁重畫
+  if (v.name === "session") loadRemote(v.id).then(() => { if (view.name === "session" && view.id === v.id) render(!(sessions[v.id] && sessions[v.id].type === "count" && view.tab === "scan")); });
   if (v.name === "issues") loadIssues();
   if (v.name === "stock") loadStock(v.loc);
 }
@@ -371,22 +393,72 @@ function newHTML() {
       ${t === "transfer" ? `<label>目的地<select id="to">${locOptions("神木園")}</select></label>` : ""}
       ${t === "receive" || t === "return" ? `<label>廠商<select id="vendor">${VENDORS.map(v => `<option>${esc(v)}</option>`).join("")}</select></label>` : ""}
     </div>
+    ${t === "receive" ? `<div id="vendInfo"></div>` : ""}
+    ${t === "count" ? `<label>盤點方式<select id="cmode">
+      <option value="">例行盤點：整間店全部品牌</option>
+      <option value="部分">輪流盤點：只盤選定的品牌</option>
+      <option value="期初">期初點收：開賣前建立這間店的期初庫存</option></select></label>
+      <div id="brandBox" hidden><span class="small muted">選這次要盤的品牌：</span><div class="checks">${[...new Set(P.map(p => p.b).filter(Boolean))].sort(natCmp).map(b => `<label><input type="checkbox" name="brand" value="${esc(b)}">${esc(b)}</label>`).join("")}</div></div>
+      <p class="small muted" id="cmodeHelp" style="margin:0"></p>` : ""}
     <label>備註<input id="memo" placeholder="${t === "receive" ? "例：第一批到貨" : t === "count" ? "例：10 月月底全盤" : "例：補貨"}"></label>
     <div class="row"><button id="back">取消</button><button class="primary grow" id="create">開始${TYPES[t].label}</button></div>
   </section>`;
 }
+// 驗收：同廠商有沒入帳的單、或有還沒到的品項時提醒
+function vendorState(vendor) {
+  const open = Object.values(sessions).filter(x => x.type === "receive" && x.vendor === vendor && x.status !== "已確認")
+    .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+  const items = P.filter(p => p.v === vendor);
+  const anyRecv = items.some(p => (RECEIVED[p.c] || 0) > 0);
+  const pending = anyRecv ? items.filter(p => p.q - (RECEIVED[p.c] || 0) > 0) : [];
+  return { open, pending, anyRecv };
+}
+function vendInfoHTML(vendor) {
+  const st = vendorState(vendor);
+  let h = "";
+  if (st.open.length) h += `<div class="note warn"><b>${esc(vendor)} 還有 ${st.open.length} 張驗收單沒有確認入帳</b>（${st.open.map(x => esc(x.date) + " " + esc(x.id)).join("、")}）。<br>補寄的貨請先把那張單入帳（沒到的品項按「有問題」填 0），否則應收會算錯、整批被標成未到貨。
+    <div class="row" style="margin-top:8px">${st.open.map(x => `<button class="sm primary" data-goopen="${esc(x.id)}">打開 ${esc(x.date)} 那張</button>`).join("")}</div></div>`;
+  if (st.pending.length) h += `<div class="note" style="display:flex;flex-direction:column;gap:6px"><span>${esc(vendor)} 之前已經到過貨，還有 <b>${st.pending.length}</b> 項沒到齊。這次是：</span>
+    <label style="flex-direction:row;align-items:center;gap:8px;color:var(--fg)"><input type="radio" name="rmode" value="補寄" checked style="width:auto">補寄：只列這 ${st.pending.length} 項待到貨品項</label>
+    <label style="flex-direction:row;align-items:center;gap:8px;color:var(--fg)"><input type="radio" name="rmode" value="" style="width:auto">新一批到貨：列出這家廠商全部品項</label></div>`;
+  return h;
+}
 function bindNew() {
   document.getElementById("back").onclick = () => go({ name: "home" });
+  const vs = document.getElementById("vendor"), vi = document.getElementById("vendInfo");
+  const showVend = () => { if (!vi || !vs) return; vi.innerHTML = vendInfoHTML(vs.value); vi.querySelectorAll("[data-goopen]").forEach(b => b.onclick = () => go({ name: "session", id: b.dataset.goopen, tab: "scan", zone: "整區" })); };
+  if (vs && vi) { vs.addEventListener("change", showVend); showVend(); }
+  const cm = document.getElementById("cmode");
+  const showMode = () => {
+    if (!cm) return;
+    document.getElementById("brandBox").hidden = cm.value === "";
+    document.getElementById("cmodeHelp").textContent = cm.value === "期初" ? "期初點收：每個品項輸入店內實際可販售的數量，樣品記在「樣品」區域。點到的數量會成為這間店的期初庫存，從 CY 帳上轉入。不選品牌＝整間店。"
+      : cm.value === "部分" ? "輪流盤點：只比對選到的品牌，其他品牌的帳面不受影響。建議每週輪 2～3 面品牌牆。" : "例行盤點：整間店的帳面品項都要點，沒點到的會算成短少。";
+  };
+  if (cm) { cm.onchange = showMode; showMode(); }
   document.getElementById("create").onclick = () => {
     const t = view.type, v = id => { const el = document.getElementById(id); return el ? el.value.trim() : ""; };
     if (t === "transfer" && v("loc") === v("to")) { toast("出貨地點和目的地不能相同"); return; }
+    let scope = "", mode = "";
+    if (t === "count" && cm) {
+      mode = cm.value;
+      const brands = [...document.querySelectorAll('input[name="brand"]:checked')].map(x => x.value);
+      if (mode === "部分" && !brands.length) { toast("請勾選這次要盤的品牌"); return; }
+      if (mode === "期初" && v("loc") === "CY") { toast("CY 不做期初點收，請改用例行盤點"); return; }
+      scope = brands.join("、");
+    }
+    if (t === "receive") {
+      const rm = document.querySelector('input[name="rmode"]:checked');
+      if (rm && rm.value === "補寄") { mode = "補寄"; scope = vendorState(v("vendor")).pending.map(p => p.c).join(","); }
+    }
     const d = v("date") || today();
     const id = { receive: "R", transfer: "T", return: "X", count: "C" }[t] + d.replace(/-/g, "") + "-" + Math.random().toString(36).slice(2, 6).toUpperCase();
     const s = { id, type: t, date: d, poDate: v("poDate"), location: v("loc"), to: v("to"), vendor: v("vendor"), memo: v("memo"),
-      createdBy: person, createdAt: nowIso(), status: "進行中", _local: true };
+      createdBy: person, createdAt: nowIso(), status: "進行中", scope, mode, _local: true };
     sessions[id] = s; saveLocal();
     enqueue("saveSession", id, { session: strip(s) });
-    go({ name: "session", id, tab: "scan", zone: "整區" });
+    const firstZone = t === "count" && scopeList(s).length ? scopeList(s)[0] : "整區";
+    go({ name: "session", id, tab: "scan", zone: firstZone });
   };
 }
 const strip = o => { const r = {}; for (const k in o) if (k[0] !== "_") r[k] = o[k]; return r; };
@@ -427,6 +499,7 @@ function sessionHTML(s) {
   <section class="panel" style="gap:8px">
     <div class="row"><span class="chip ${TYPES[s.type].chip}">${TYPES[s.type].label}</span>
       <span class="chip ${statusLabel(s) === "在途" ? "warn" : locked(s) ? "ok" : ""}">${esc(statusLabel(s))}</span>
+      ${s.mode && s.mode !== "只入帳已點" ? `<span class="chip info">${esc(s.mode === "部分" ? "輪流盤點" : s.mode === "期初" ? "期初點收" : s.mode)}</span>` : ""}
       <span class="grow small muted">${s.vendor ? esc(s.vendor) + " · " : ""}作業日 ${esc(s.date)}${s.poDate ? " · 進貨單 " + esc(s.poDate) : ""}${s.memo ? " · " + esc(s.memo) : ""}<br>${esc(s.id)} · ${esc(s.createdBy || "")}</span>
       <button class="ghost sm" id="home">返回</button></div>
     <div class="tabs" role="tablist">
@@ -454,7 +527,7 @@ function scanHTML(s) {
   return `
   <section class="panel">
     <div class="row">
-      <label style="flex:2">區域<input id="zone" list="zonelist" value="${esc(view.zone)}"><datalist id="zonelist">${ZONES.map(z => `<option value="${z}">`).join("")}</datalist></label>
+      <label style="flex:2">${s.type === "count" ? "區域（品牌牆）" : "區域"}<input id="zone" list="zonelist" value="${esc(view.zone)}"><datalist id="zonelist">${zoneOptions(s).map(z => `<option value="${esc(z)}">`).join("")}</datalist></label>
       <label>操作人（必填）<input id="who2" value="${esc(person)}" placeholder="你的名字"></label>
     </div>
     ${s.type === "receive" ? `
@@ -475,11 +548,23 @@ function scanHTML(s) {
     <h3 id="mineTitle"></h3>
     <div id="mine" class="list"></div>
   </section>
-  ${s.type === "count" ? `<section class="panel"><div class="row"><h3 class="grow">帳面清單（${esc(s.location)}）</h3>
+  ${s.type === "count" ? `<section class="panel"><div class="row"><h3 class="grow">${isOpening(s) ? "點收清單" : "帳面清單"}（${esc(s.location)}${zoneBrand(s) ? "｜" + esc(zoneBrand(s)) : ""}）</h3><button class="sm ghost" id="printSheet">列印盤點表</button></div>
+    <div class="row">
     <div class="filters"><button aria-pressed="${bookFilter === "todo"}" data-bf="todo">未點</button><button aria-pressed="${bookFilter === "diff"}" data-bf="diff">有差異</button><button aria-pressed="${bookFilter === "all"}" data-bf="all">全部</button></div></div>
-    <span class="small muted">帳面數是上次盤點加減之後的進出算出來的。每一項都要實際點過；點完數量和帳面不同，結案前要複盤或填原因。</span>
+    <span class="small muted">${isOpening(s) ? "「預計」是料號表的陳列數量，只當參考。請照實際點到的可販售數量記錄；樣品切到「樣品」區域另外記。" : "區域選品牌，清單就只列那個品牌，依品類排好。每一項都要實際點過；點完數量和帳面不同，結案前要複盤或填原因。"}</span>
     <div id="booklist" class="list"></div></section>` : ""}`}`;
 }
+// 盤點的區域選項：這次範圍內的品牌（或帳面上有的品牌），期初點收多一個「樣品」
+function zoneOptions(s) {
+  if (s.type !== "count") return ZONES;
+  let brands = scopeList(s);
+  if (!brands.length) {
+    const r = remote[s.id] || {}, codes = Object.keys(Object.assign({}, r.book || {}, r.plan || {}));
+    brands = [...new Set(codes.map(c => (byCode.get(c) || {}).b).filter(Boolean))].sort(natCmp);
+  }
+  return ["整區"].concat(brands, isOpening(s) ? [SAMPLE] : []);
+}
+const zoneBrand = s => s.type === "count" && view.zone && view.zone !== "整區" && view.zone !== SAMPLE && P.some(p => p.b === view.zone) ? view.zone : null;
 function hitHTML() {
   if (!lastHit) return "";
   if (lastHit.miss) return `<div class="card miss"><div class="nm">找不到這個條碼</div><div class="mono">${esc(lastHit.raw)}</div>
@@ -521,7 +606,7 @@ function retShown(s) {
   let rows = retRows(s);
   if (expectFilter.trim()) { const m = new Set(suggest(expectFilter, rows.map(r => r.p), 999).map(r => r.p.c)); rows = rows.filter(r => m.has(r.p.c)); }
   if (retFilter === "picked") rows = rows.filter(r => r.tot);
-  return rows.sort((a, b) => String(a.p.n).localeCompare(String(b.p.n), "zh-Hant"));
+  return sortByProd(rows);
 }
 function retListHTML(s) {
   if (!bookOf(view.id)) return `<p class="small muted" style="margin:0">${noBookMsg(view.id)}</p>`;
@@ -529,7 +614,7 @@ function retListHTML(s) {
   const sum = document.getElementById("retSum");
   if (sum) sum.textContent = `已選 ${all.filter(r => r.tot).length} 項 · ${all.reduce((a, r) => a + r.tot, 0)} 件`;
   const head = expectFilter.trim() ? `<div class="row small" style="padding:6px 0"><span class="grow muted">找到 ${rows.length} 項</span><button class="sm ghost" data-clearflt="1">顯示全部</button></div>` : "";
-  return head + (rows.map(r => {
+  return head + (grouped(rows, r => {
     const st = !r.tot ? "" : r.tot > r.b ? `<span class="chip warn">超過帳面 ${r.tot - r.b}</span>` : r.tot === r.b ? `<span class="chip ok">全退</span>` : `<span class="chip info">退 ${r.tot}</span>`;
     return `<div class="item"><span class="grow" style="min-width:160px"><span class="name">${esc(r.p.n)}</span><br><span class="small mono muted">${esc(r.p.c)}${r.p.bc ? " · " + esc(r.p.bc) : ""}</span><br>
       <span class="small">帳面 <b class="mono">${r.b}</b>　${st}</span></span>
@@ -537,23 +622,27 @@ function retListHTML(s) {
         <button class="sm ${r.tot && r.tot === r.b ? "primary" : ""}" data-retfull="${esc(r.p.c)}" data-b="${r.b}" ${r.b > 0 ? "" : "disabled"}>全退</button>
         <label style="min-width:0;flex:0 0 88px">退貨數<input type="number" min="0" inputmode="numeric" data-rq="${esc(r.p.c)}" value="${r.tot || ""}" placeholder="0"></label>
       </span></div>`;
-  }).join("") || `<p class="small muted" style="margin:0">${retFilter === "picked" ? "還沒有填數量的品項。" : expectFilter.trim() ? "沒有符合的品項。" : "這家廠商在這個地點沒有帳面庫存。"}</p>`);
+  }) || `<p class="small muted" style="margin:0">${retFilter === "picked" ? "還沒有填數量的品項。" : expectFilter.trim() ? "沒有符合的品項。" : "這家廠商在這個地點沒有帳面庫存。"}</p>`);
 }
 function bookListHTML(s) {
-  const book = bookOf(view.id);
-  if (!book) return `<p class="small muted" style="margin:0">連上網路後會顯示帳面清單。</p>`;
-  const t = totals(view.id);
-  const codes = new Set(Object.keys(book).filter(c => book[c] > 0));
+  const r0 = remote[view.id] || {}, book = bookOf(view.id), opening = isOpening(s), plan = r0.plan || {};
+  if (!book && !opening) return `<p class="small muted" style="margin:0">連上網路後會顯示帳面清單。</p>`;
+  const t = totals(view.id), ref = opening ? plan : book, brand = zoneBrand(s), sampleZone = view.zone === SAMPLE;
+  const codes = new Set(Object.keys(ref || {}).filter(c => ref[c] > 0));
+  if (opening) Object.keys(book || {}).forEach(c => book[c] > 0 && codes.add(c));
   for (const c of t.keys()) if (byCode.has(c)) codes.add(c);
-  let rows = [...codes].map(c => { const p = byCode.get(c) || { c, n: "（主檔已無此品項）" }, b = book[c] || 0, g = t.get(c), q = g ? g.qty : 0; return { p, b, q, done: !!g }; });
-  const todo = rows.filter(r => !r.done).length, diff = rows.filter(r => r.done && r.q !== r.b).length;
-  if (bookFilter === "todo") rows = rows.filter(r => !r.done); else if (bookFilter === "diff") rows = rows.filter(r => r.done && r.q !== r.b);
-  rows.sort((a, b) => String(a.p.n).localeCompare(String(b.p.n), "zh-Hant"));
-  return `<p class="small" style="margin:0">共 ${codes.size} 項，未點 <b>${todo}</b> 項，有差異 <b>${diff}</b> 項。</p>` +
-    (rows.map(r => `<div class="item"><span class="grow"><span class="name">${esc(r.p.n)}</span><br><span class="small mono muted">${esc(r.p.c)}</span></span>
-      <span class="mono small" style="text-align:right">帳面 <b>${r.b}</b><br>已點 <b>${r.done ? r.q : "—"}</b></span>
-      <button class="sm" data-pickbook="${esc(r.p.c)}">記錄</button></div>`).join("") || `<p class="small muted" style="margin:0">${bookFilter === "todo" ? "全部都點過了。" : "沒有品項。"}</p>`);
+  let rows = [...codes].map(c => { const p = byCode.get(c) || { c, n: "（主檔已無此品項）" }, b = (ref || {})[c] || 0, g = t.get(c), q = g ? g.qty : 0; return { p, b, q, done: !!g }; });
+  if (brand) rows = rows.filter(r => r.p.b === brand);
+  const all = rows.length, todo = rows.filter(r => !r.done).length, diff = rows.filter(r => r.done && r.q !== r.b).length;
+  if (!sampleZone) { if (bookFilter === "todo") rows = rows.filter(r => !r.done); else if (bookFilter === "diff") rows = rows.filter(r => r.done && r.q !== r.b); }
+  sortByProd(rows);
+  const label = opening ? "預計" : "帳面";
+  return `<p class="small" style="margin:0">${brand ? esc(brand) + "：" : ""}共 ${all} 項，未點 <b>${todo}</b> 項，${opening ? "和預計不同" : "有差異"} <b>${diff}</b> 項。${sampleZone ? "目前在「樣品」區域：只記樣品件數，不算庫存。" : ""}</p>` +
+    (grouped(rows, r => `<div class="item"><span class="grow"><span class="name">${esc(r.p.n)}</span><br><span class="small mono muted">${esc(r.p.c)}</span></span>
+      <span class="mono small" style="text-align:right">${label} <b>${r.b}</b><br>已點 <b>${r.done ? r.q : "—"}</b></span>
+      <button class="sm" data-pickbook="${esc(r.p.c)}">記錄</button></div>`) || `<p class="small muted" style="margin:0">${bookFilter === "todo" ? "全部都點過了。" : "沒有品項。"}</p>`);
 }
+
 // 拍照區塊：key 用來區分是哪個表單
 const formPhotos = {}; // key -> [{id, dataUrl}]
 function photoBoxHTML(key) {
@@ -670,9 +759,10 @@ const shortKind = k => ({ "外箱或商品破損": "破損", "送錯款式或顏
 function expectHTML(s) {
   const t = totals(view.id);
   let gotSum = 0, needSum = 0;
-  const pool = P.filter(p => p.v === s.vendor);
+  const sc = new Set(scopeList(s));
+  const pool = sortByProd(P.filter(p => p.v === s.vendor && (!sc.size || sc.has(p.c) || t.has(p.c))), p => p);
   const show = expectFilter.trim() ? new Set(suggest(expectFilter, pool, 9999).map(x => x.p.c)) : null;
-  let shown = 0, total = 0;
+  let shown = 0, total = 0, lastCat = null;
   const todo = [];
   const rows = pool.map(p => {
     const g = (t.get(p.c) || { qty: 0 }).qty, need = remainingFor(s, p.c, g);
@@ -682,6 +772,7 @@ function expectHTML(s) {
     if (show && !show.has(p.c)) return "";
     shown++;
     const fx = (t.get(p.c) || {}).fixed;
+    const grp = p.cat !== lastCat ? `<div class="grp">${esc(p.cat || "未分類")}</div>` : ""; lastCat = p.cat;
     const st = g === need ? ["ok", "相符"] : g === 0 ? (fx ? ["bad", "未到"] : ["", "未點"]) : g < need ? ["warn", `短 ${need - g}`] : ["bad", `多 ${g - need}`];
     const head = `<span class="grow"><span class="name">${esc(p.n)}</span><br><span class="small mono muted">${p.c}${p.bc ? "" : " · 需貼六福標"}${need !== p.q ? ` · 訂 ${p.q}，先前已收 ${p.q - need}` : ""}</span></span>`;
     const kinds = issuesFor(p.c);
@@ -689,7 +780,7 @@ function expectHTML(s) {
     if (editing.has(p.c)) {
       const v = g || need, prev = openIssuesFor(p.c), prevKinds = new Set(prev.map(i => i["異常類型"]));
       const prevNote = (prev.find(i => i["說明"]) || {})["說明"] || "", pp = prevPhotos(p.c), prevN = pp.urls.length + pp.ids.length;
-      return `<div class="item" style="flex-direction:column;align-items:stretch">
+      return grp + `<div class="item" style="flex-direction:column;align-items:stretch">
         <div class="row">${head}<span class="mono small">應收 ${need}</span></div>
         <label style="min-width:0">實收數量（實際收到的總數）<input type="number" min="0" inputmode="numeric" id="ed-${p.c}" value="${v}"></label>
         <div style="display:flex;flex-direction:column;gap:6px">
@@ -710,7 +801,7 @@ function expectHTML(s) {
     const actions = g === need && !hasOpen
       ? `<button class="sm ghost" data-edit="${p.c}">有問題</button>`
       : `<button class="sm" data-match="${p.c}" data-need="${need - g}" data-total="${need}">${hasOpen ? "改為相符" : "相符 ✓"}</button><button class="sm" data-edit="${p.c}">有問題</button>`;
-    return `<div class="item">${head}<span class="mono small">${g}/${need}</span><span class="chip ${st[0]}">${st[1]}</span>${tags}${actions}</div>`;
+    return grp + `<div class="item">${head}<span class="mono small">${g}/${need}</span><span class="chip ${st[0]}">${st[1]}</span>${tags}${actions}</div>`;
   });
   const sum = document.getElementById("recvSum"); if (sum) sum.textContent = `${gotSum} / ${needSum}`;
   allOkCodes = todo;
@@ -744,7 +835,33 @@ function refreshScanParts() {
     const rc = document.getElementById("retClear"); if (rc) rc.onclick = () => { const rows = retRows(s).filter(r => r.tot); let ok = true; rows.forEach(r => { if (ok) ok = retSet(r.p.c, 0); }); if (ok && rows.length) toast("已清除"); refreshScanParts(); };
   }
   document.querySelectorAll("[data-rf]").forEach(b => b.onclick = () => { retFilter = b.dataset.rf; document.querySelectorAll("[data-rf]").forEach(x => x.setAttribute("aria-pressed", x.dataset.rf === retFilter)); refreshScanParts(); });
+  const ps = document.getElementById("printSheet"); if (ps) ps.onclick = () => printCountSheet(s);
   document.querySelectorAll("[data-bf]").forEach(b => b.onclick = () => { bookFilter = b.dataset.bf; document.querySelectorAll("[data-bf]").forEach(x => x.setAttribute("aria-pressed", x.dataset.bf === bookFilter)); refreshScanParts(); });
+}
+// 紙本盤點表：依品牌、品類排序，留空白欄手寫；區域選了品牌就只印那個品牌
+function printCountSheet(s) {
+  const r0 = remote[s.id] || {}, opening = isOpening(s), ref = (opening ? r0.plan : r0.book) || {}, brand = zoneBrand(s);
+  let rows = Object.keys(ref).filter(c => ref[c] > 0 && byCode.has(c)).map(c => ({ p: byCode.get(c), b: ref[c] }));
+  if (brand) rows = rows.filter(r => r.p.b === brand);
+  sortByProd(rows);
+  const label = opening ? "預計" : "帳面";
+  let body = "", lastB = null, lastC = null;
+  rows.forEach(r => {
+    if (r.p.b !== lastB) { body += `<tr class="b"><td colspan="5">${esc(r.p.b)}</td></tr>`; lastB = r.p.b; lastC = null; }
+    if (r.p.cat !== lastC) { body += `<tr class="c"><td colspan="5">${esc(r.p.cat || "未分類")}</td></tr>`; lastC = r.p.cat; }
+    body += `<tr><td>${esc(r.p.n)}</td><td class="m">${esc(r.p.c)}</td><td class="n">${r.b}</td><td></td><td></td></tr>`;
+  });
+  const html = `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><title>盤點表 ${esc(s.location)} ${esc(s.date)}</title>
+  <style>body{font-family:"Noto Sans TC",sans-serif;font-size:12px;margin:16px}h1{font-size:16px;margin:0 0 4px}p{margin:0 0 10px;color:#555}
+  table{border-collapse:collapse;width:100%}th,td{border:1px solid #999;padding:4px 6px;text-align:left}th{background:#eee}
+  td.m{font-family:monospace;font-size:11px}td.n{text-align:right;width:44px}td:nth-child(4){width:60px}td:nth-child(5){width:120px}
+  tr.b td{background:#dde8e0;font-weight:700;font-size:13px}tr.c td{background:#f4f4f1;font-weight:700}@media print{button{display:none}}</style></head>
+  <body><button onclick="print()">列印</button><h1>${opening ? "期初點收表" : "盤點表"}｜${esc(s.location)}${brand ? "｜" + esc(brand) : ""}</h1>
+  <p>單號 ${esc(s.id)}　日期 ${esc(s.date)}　盤點人＿＿＿＿＿＿　共 ${rows.length} 項${opening ? "　樣品請另外記在備註欄" : ""}</p>
+  <table><thead><tr><th>品名</th><th>產品編號</th><th>${label}</th><th>實點</th><th>備註</th></tr></thead><tbody>${body}</tbody></table></body></html>`;
+  const w = window.open("", "_blank");
+  if (!w) { toast("瀏覽器擋住了新視窗，請允許彈出視窗"); return; }
+  w.document.write(html); w.document.close();
 }
 function bindHit(s) {
   const h = document.getElementById("hit");
@@ -1004,7 +1121,7 @@ function bindSession(s) {
   if (view.tab === "res") { bindResult(s); return; }
   if (locked(s)) return;
   const z = document.getElementById("zone");
-  if (z) z.onchange = () => { view.zone = z.value.trim() || "整區"; LS.set("zone." + view.id, view.zone); lastHit = null; refreshScanParts(); };
+  if (z) z.onchange = () => { view.zone = z.value.trim() || "整區"; LS.set("zone." + view.id, view.zone); lastHit = null; if (s.type === "count") render(); else refreshScanParts(); };
   const w = document.getElementById("who2"); w.onchange = () => { person = w.value.trim(); LS.set("person", person); };
   const flt = document.getElementById("flt");
   if (flt) {
@@ -1042,12 +1159,23 @@ function resultRows(s) {
   const t = totals(view.id), rows = [], seenC = new Set();
   const book = remote[view.id] && remote[view.id].book;
   if (s.type === "receive") {
-    for (const p of P.filter(p => p.v === s.vendor)) {
+    const sc = new Set(scopeList(s));
+    for (const p of sortByProd(P.filter(p => p.v === s.vendor && (!sc.size || sc.has(p.c))), p => p)) {
       const g = t.get(p.c); seenC.add(p.c);
       const qty = g ? g.qty : 0, ref = remainingFor(s, p.c, qty);
       if (!qty && !ref) continue;
       rows.push({ p, qty, ref, st: qty === ref ? "ok" : qty === 0 ? "none" : qty < ref ? "short" : "over", g });
     }
+  } else if (s.type === "count" && isOpening(s)) {
+    const plan = (remote[view.id] && remote[view.id].plan) || {};
+    const codes = new Set(Object.keys(plan).concat([...t.keys()].filter(c => byCode.has(c))));
+    for (const code of codes) {
+      const g = t.get(code); seenC.add(code);
+      const p = byCode.get(code) || { c: code, n: "（主檔已無此品項）", b: "", v: "" };
+      const qty = g ? g.qty : 0, b = plan[code] || 0;
+      rows.push({ p, qty, first: qty, ref: b, bd: null, st: qty === b ? "ok" : qty === 0 ? "none" : qty < b ? "short" : "over", g });
+    }
+    sortByProd(rows);
   } else if (s.type === "count" && book) {
     const bd = (remote[view.id] && remote[view.id].breakdown) || {}, rc = recounts(view.id);
     const codes = new Set(Object.keys(book).concat(Object.keys(bd).filter(c => Object.values(bd[c]).some(v => v))).concat(Object.keys(rc)));
@@ -1058,6 +1186,7 @@ function resultRows(s) {
       const qty = re ? re.qty : first;
       rows.push({ p, qty, first, re, ref: b, bd: bd[code], st: qty === b ? (b ? "ok" : "zero") : qty === 0 ? "none" : qty < b ? "short" : "over", g });
     }
+    sortByProd(rows);
   } else if ((s.type === "transfer" || s.type === "return") && book) {
     for (const [code, g] of t) {
       const p = byCode.get(code); if (!p) continue; seenC.add(code);
@@ -1076,6 +1205,10 @@ function resultRows(s) {
   return rows.map(r => Object.assign(r, { zones: r.g ? r.g.zones : {}, people: r.g ? [...r.g.people] : [] }));
 }
 function autoWarnHTML(s, rows) {
+  if (isOpening(s)) {
+    const smp = Object.values(sheetsFor(view.id)).filter(x => x.zone === SAMPLE).reduce((a, x) => a + Object.values(x.counts || {}).reduce((m, q) => m + (+q || 0), 0), 0);
+    return `<span class="small">期初點收：點到的可販售數量會成為「${esc(s.location)}」的期初庫存，差額從 CY 帳上轉入。${smp ? `樣品 ${smp} 件另記在「樣品點收」分頁，不算庫存。` : ""}和陳列數量差很多的品項，入帳前請再看一次。</span>`;
+  }
   if (s.type === "count") {
     const none = rows.filter(r => r.st === "none").length, sh = rows.filter(r => r.st === "short").length, ov = rows.filter(r => r.st === "over").length;
     if (!none && !sh && !ov) return `<span class="small">全部品項都和帳面相符。</span>`;
@@ -1088,7 +1221,9 @@ function autoWarnHTML(s, rows) {
   if (s.type !== "receive") return "";
   const none = rows.filter(r => r.st === "none").length, diff = rows.filter(r => r.st === "short" || r.st === "over").length;
   if (!none && !diff) return "";
-  return `<span class="small" style="color:var(--bad)">${none ? `${none} 個品項沒有掃到，會自動標為「未到貨」異常。` : ""}${diff ? `${diff} 個品項數量不符，沒回報的會自動標為短少或超收。` : ""}有掃漏的請先取消、補掃。</span>`;
+  const big = none >= 3 && none * 2 > rows.length;
+  return `<span class="small" style="color:var(--bad)${big ? ";font-size:15px;font-weight:700" : ""}">${none ? `${none} 個品項沒有點到，會自動標為「未到貨」異常。` : ""}${diff ? `${diff} 個品項數量不符，沒回報的會自動標為短少或超收。` : ""}有漏點的請先取消、補點。</span>
+    ${big ? `<label style="flex-direction:row;align-items:flex-start;gap:8px;color:var(--fg)"><input type="checkbox" id="onlyCounted" style="width:auto;margin-top:3px"><span class="small"><b>只入帳有點到的品項</b>：沒點到的 ${none} 項維持「待到貨」，不標未到貨，之後到貨再開補寄單。</span></label>` : ""}`;
 }
 const BD_COLS = [["open", "上次盤點"], ["recv", "＋進貨"], ["tin", "＋調入"], ["tout", "−調出"], ["ret", "−退貨"], ["sales", "−銷售"]];
 function resultInner(s) {
@@ -1106,7 +1241,7 @@ function resultInner(s) {
     receive: "確認後，實收數量會記入「" + s.location + "」的庫存。",
     transfer: `確認後，會從「${s.location}」扣除，貨品變成「在途」；「${s.to}」收到後按「確認收貨」，才會加到「${s.to}」。`,
     return: `確認後，會從「${s.location}」的庫存扣除，並產生退貨單 PDF。`,
-    count: `確認後，差異會記為盤差並產生盤差單 PDF，「${s.location}」的帳面數改成這次的盤點數。`
+    count: isOpening(s) ? `確認後會建立「${s.location}」的期初庫存。` : `確認後，差異會記為盤差並產生盤差單 PDF，「${s.location}」的帳面數改成這次的盤點數。${scopeList(s).length ? `這次只盤 ${scopeList(s).join("、")}，其他品牌的帳面不變。` : ""}`
   }[s.type];
   return `
   <section class="stats">
@@ -1114,7 +1249,7 @@ function resultInner(s) {
     ${keys.map(k => `<div class="stat"><span class="small muted">${ST[k][1]}</span><b>${rows.filter(r => r.st === k).length}</b></div>`).join("")}
   </section>
   ${s.type === "count" && !(remote[view.id] && remote[view.id].book) ? `<div class="note">連上網路後會顯示帳面數並比對。</div>` : ""}
-  ${s.type === "count" && !locked(s) && remote[view.id] && remote[view.id].book ? diffPanelHTML(s, rows) : ""}
+  ${s.type === "count" && !isOpening(s) && !locked(s) && remote[view.id] && remote[view.id].book ? diffPanelHTML(s, rows) : ""}
   ${s.type === "transfer" && locked(s) ? transferRecvHTML(s, rows) : ""}
   ${s.type === "count" ? `<div class="note">應有 = 上次盤點 ＋ 進貨 ＋ 調入 − 調出 − 退貨 − POS 銷售。${(remote[view.id] && remote[view.id].lastCount) ? `上次盤點是 ${esc(remote[view.id].lastCount.date)}。` : "這個地點還沒有盤點過，從第一筆進貨開始算。"}POS 銷售要先貼到試算表「POS銷售」分頁，差異才會準。</div>` : ""}
   <section class="panel" style="gap:8px">
@@ -1131,7 +1266,7 @@ function resultInner(s) {
       const parts = BD_COLS.filter(([k]) => k === "open" || b[k]).map(([k, l]) => `${k === "open" ? "上次" : l} ${b[k] || 0}`).join("　");
       return `<div class="item" style="align-items:flex-start">
         <span class="grow"><span class="name">${esc(x.p.n)}</span><br><span class="small mono muted">${esc(x.p.c)}</span><br>
-        <span class="small mono">${parts}　＝ 應有 <b>${x.ref ?? 0}</b></span>${x.people.length ? `<br><span class="small muted">盤點人：${esc(x.people.join("、"))}${x.re ? `　複盤：${esc(x.re.person)}（第一次 ${x.first}）` : ""}</span>` : x.re ? `<br><span class="small muted">複盤：${esc(x.re.person)}</span>` : ""}</span>
+        <span class="small mono">${isOpening(s) ? `預計（陳列數量） <b>${x.ref ?? 0}</b>` : `${parts}　＝ 應有 <b>${x.ref ?? 0}</b>`}</span>${x.people.length ? `<br><span class="small muted">盤點人：${esc(x.people.join("、"))}${x.re ? `　複盤：${esc(x.re.person)}（第一次 ${x.first}）` : ""}</span>` : x.re ? `<br><span class="small muted">複盤：${esc(x.re.person)}</span>` : ""}</span>
         <span style="text-align:right;display:flex;flex-direction:column;align-items:flex-end;gap:4px"><span class="mono">實盤 <b>${x.qty}</b></span>
         <span class="mono small">${d > 0 ? "+" : ""}${d}</span><span class="chip ${ST[x.st][0]}">${ST[x.st][1]}</span></span></div>`;
     }).join("") || `<p class="muted">沒有品項。</p>`}</div></section>` : `<div class="tablewrap"><table>
@@ -1182,14 +1317,15 @@ function bindResult(s) {
       await flush();
       if (queue.length) throw new Error("還有資料沒有上傳");
       let rs = {};
-      if (s.type === "count") {
+      if (s.type === "count" && !isOpening(s)) {
         const diffs = resultRows(s).filter(r => r.qty !== (r.ref || 0) && byCode.has(r.p.c));
         const mine = reasons[s.id] || {};
         const miss = diffs.filter(r => !mine[r.p.c]);
         if (miss.length) { confirmAsk = false; render(true); toast(`還有 ${miss.length} 個品項有差異、沒有填原因：${miss.slice(0, 3).map(r => r.p.n).join("、")}`); const d = document.getElementById("diffPanel"); if (d && d.scrollIntoView) d.scrollIntoView(); return; }
         diffs.forEach(r => rs[r.p.c] = mine[r.p.c]);
       }
-      const j = await apiPost({ a: "finalize", id: s.id, person, reasons: rs });
+      const oc = document.getElementById("onlyCounted");
+      const j = await apiPost({ a: "finalize", id: s.id, person, reasons: rs, onlyCounted: !!(oc && oc.checked) });
       s.status = "已確認"; s.confirmedBy = person; s.confirmedAt = nowIso(); delete s._local; saveLocal();
       toast(j.already ? "這張單之前已經入帳" : j.docError ? `已入帳，但${j.docError}` : `已入帳，寫入 ${j.written} 筆異動${j.autoIssues ? `，自動標示 ${j.autoIssues} 項數量異常` : ""}${j.doc ? `，${{ count: "盤差單", return: "退貨單" }[s.type] || "驗收單"} PDF 已產生` : ""}${s.type === "transfer" ? "，貨品在途，等目的地確認收貨" : ""}`);
       confirmAsk = false; await loadRemote(s.id); await refreshReceived(); render();

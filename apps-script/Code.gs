@@ -23,11 +23,14 @@ var TABS = {
   docs: '單據',
   log: '操作紀錄',
   issueSum: '異常彙總',
-  variances: '盤差對帳'
+  variances: '盤差對帳',
+  samples: '樣品點收',
+  notify: '通知設定',
+  notifyQueue: '通知佇列'
 };
 
 var HEADERS = {
-  sessions: ['單號', '類型', '作業日期', '進貨單日期', '地點', '目的地', '廠商', '備註', '建立人', '建立時間', '狀態', '確認人', '確認時間', '更新時間', '收貨人', '收貨時間'],
+  sessions: ['單號', '類型', '作業日期', '進貨單日期', '地點', '目的地', '廠商', '備註', '建立人', '建立時間', '狀態', '確認人', '確認時間', '更新時間', '收貨人', '收貨時間', '範圍', '模式'],
   scans: ['紀錄鍵', '單號', '區域', '人員', '裝置', '產品編號', '數量', '更新時間'],
   ledger: ['單號', '作業日期', '類型', '地點', '產品編號', '品名', '廠商', '數量', '人員', '寫入時間'],
   counts: ['單號', '盤點日期', '地點', '產品編號', '品名', '帳面數', '實盤數', '差異', '確認人', '確認時間', '上次盤點', '進貨', '調入', '調出', '退貨', 'POS銷售', '原因', '盤點人', '複盤數', '複盤人'],
@@ -38,8 +41,23 @@ var HEADERS = {
   issueSum: ['單號', '廠商', '產品編號', '廠商條碼', '品名', '問題', '說明', '照片', '回報人', '最後回報時間', '處理狀態'],
   issues: ['編號', '回報時間', '單號', '地點', '廠商', '產品編號', '品名', '異常類型', '數量', '說明', '回報人', '處理狀態', '處理備註', '更新時間', '照片'],
   sales: ['銷售日期', '地點', '產品編號或條碼', '數量', '備註'],
-  stock: ['地點', '產品編號', '品名', '廠商', '帳面數']
+  stock: ['地點', '產品編號', '品名', '廠商', '帳面數'],
+  samples: ['單號', '點收日期', '地點', '品牌', '廠商', '產品編號', '品名', '樣品件數', '點收人', '確認時間'],
+  notify: ['啟用', '事件', '收件人（多個用逗號分隔）', '寄送方式', '說明'],
+  notifyQueue: ['時間', '事件', '主旨', '內容']
 };
+
+// 通知事件：在「通知設定」分頁勾選啟用、填收件人才會寄；寄送方式可選「即時」或「每日彙整」（每天 18:00）
+var NOTIFY_EVENTS_ = [
+  ['驗收入帳', '每日彙整', '驗收單確認入帳，附驗收單 PDF 連結與差異摘要'],
+  ['回報異常', '即時', '現場回報破損、送錯、缺中文標示等問題（不含自動標示）'],
+  ['自動標示未到貨', '即時', '驗收入帳時有品項沒點到或數量不符，自動建立異常'],
+  ['驗收單逾期未入帳', '每日彙整', '驗收單建立超過 2 天還沒確認入帳'],
+  ['調撥在途未收貨', '每日彙整', '調撥出貨超過 3 天，目的地還沒確認收貨'],
+  ['盤點結案', '即時', '盤點或期初點收確認入帳，附盤差摘要與盤差單 PDF'],
+  ['退貨入帳', '每日彙整', '退貨單確認入帳，附退貨單 PDF'],
+  ['工具執行錯誤', '即時', '工具發生非預期的錯誤（操作錯誤不會寄）']
+];
 
 var TYPE_LABEL = { receive: '驗收', transfer: '調撥', return: '退貨', count: '盤點' };
 
@@ -62,6 +80,7 @@ function setup() {
     st.getRange('A1:A4').setFontWeight('bold');
     st.setColumnWidth(1, 220); st.setColumnWidth(2, 420);
   }
+  try { setupNotifications(); } catch (e) {}
   var def = ss.getSheetByName('工作表1') || ss.getSheetByName('Sheet1');
   if (def && ss.getSheets().length > 1 && def.getLastRow() === 0) ss.deleteSheet(def);
   // 讀一次料號表，觸發授權並確認可以讀到
@@ -113,7 +132,7 @@ function doPost(e) {
         case 'saveSheet': return saveSheet_(body);
         case 'saveIssue': return saveIssue_(body.issue);
         case 'savePhoto': return savePhoto_(body);
-        case 'finalize': return finalize_(body.id, who, body.reasons || {});
+        case 'finalize': return finalize_(body.id, who, body.reasons || {}, { onlyCounted: !!body.onlyCounted });
         case 'reopen': return reopen_(body.id);
         case 'deleteSession': return deleteSession_(body.id);
         case 'refreshReceipt': return refreshReceipt_(body.id);
@@ -138,8 +157,17 @@ function run_(pin, fn) {
     r.ok = true;
     return json_(r);
   } catch (err) {
-    return json_({ ok: false, error: String(err && err.message || err) });
+    var msg = String(err && err.message || err);
+    if (unexpectedError_(err)) { try { notify_('工具執行錯誤', '工具發生錯誤', ['錯誤：' + msg, '操作人：' + (CURRENT_.who || ''), '裝置：' + (CURRENT_.device || ''), '時間：' + nowIso_()]); } catch (e) {} }
+    return json_({ ok: false, error: msg });
   }
+}
+
+// 操作上的提醒（例如沒填原因）用 Error 丟出，訊息是中文；程式或 Google 服務的錯誤才通知
+function unexpectedError_(err) {
+  if (!err) return false;
+  if (err.name && err.name !== 'Error') return true; // TypeError、RangeError 等
+  return /Exception|Service|Exceeded|quota|timed out|timeout|Cannot|undefined|null|serv/i.test(String(err.message || err));
 }
 
 function json_(o) {
@@ -271,12 +299,13 @@ function sessionObj_(r, tinIds) {
 
 // 一張單的數量：各區域加總；盤點的「複盤」區域會取代第一次的數量（同品項取最後一次複盤）
 function sessionTotals_(id) {
-  var first = {}, people = {}, rc = {}, rcBy = {}, rcAt = {};
+  var first = {}, people = {}, rc = {}, rcBy = {}, rcAt = {}, smp = {}, smpBy = {};
   rows_('scans').forEach(function (r) {
     if (String(r[1]) !== String(id)) return;
     var c = String(r[5]);
     if (c.charAt(0) === '?') return; // 未知條碼不入帳
     var q = Number(r[6] || 0), at = r[7] instanceof Date ? iso_(r[7]) : String(r[7]);
+    if (String(r[2]) === '樣品') { smp[c] = (smp[c] || 0) + q; if (q) smpBy[c] = String(r[3] || ''); return; } // 期初點收的樣品：不算庫存
     if (String(r[2]) === '複盤' || String(r[2]) === '更正') {
       if (!(c in rcAt) || at >= rcAt[c]) { rc[c] = q; rcBy[c] = String(r[3] || ''); rcAt[c] = at; }
       return;
@@ -290,7 +319,41 @@ function sessionTotals_(id) {
   Object.keys(rc).forEach(function (c) { if (rc[c]) totals[c] = rc[c]; else delete totals[c]; });
   var ppl = {};
   Object.keys(people).forEach(function (c) { ppl[c] = Object.keys(people[c]).join('、'); });
-  return { totals: totals, first: first, recount: rc, recountBy: rcBy, people: ppl };
+  return { totals: totals, first: first, recount: rc, recountBy: rcBy, people: ppl, samples: smp, samplesBy: smpBy };
+}
+
+// 作業單的範圍：驗收補寄單＝產品編號（逗號分隔），盤點＝品牌（頓號分隔）；空白＝全部
+function scopeList_(s) {
+  return String(s['範圍'] || '').split(/[,、\n]/).map(function (x) { return x.trim(); }).filter(String);
+}
+function inCountScope_(s, P) {
+  var brands = scopeList_(s);
+  if (!brands.length) return function () { return true; };
+  var set = {}; brands.forEach(function (b) { set[b] = 1; });
+  return function (c) { return !!(P[c] && set[P[c].b]); };
+}
+
+// 料號表各店「○○ 陳列數量」分頁：期初點收時當作預計數量參考
+function loadPlans_() {
+  var out = {}, locs = getLocations_();
+  try {
+    SpreadsheetApp.openById(MASTER_SPREADSHEET_ID).getSheets().forEach(function (sh) {
+      var name = sh.getName();
+      if (name.indexOf('陳列數量') < 0) return;
+      var loc = null;
+      locs.forEach(function (l) { if (!loc && l && name.indexOf(l) >= 0) loc = l; });
+      if (!loc) return;
+      var vals = sh.getDataRange().getDisplayValues(), H = vals[0] || [], ci = -1, qi = -1;
+      H.forEach(function (h, j) { h = String(h).trim(); if (ci < 0 && h.indexOf('產品編號') === 0) ci = j; if (h.indexOf('陳列數量') === 0) qi = j; });
+      if (ci < 0 || qi < 0) return;
+      var m = out[loc] = out[loc] || {};
+      for (var r = 1; r < vals.length; r++) {
+        var c = String(vals[r][ci] || '').trim(), q = Number(String(vals[r][qi] || '').replace(/,/g, '')) || 0;
+        if (/^\d{8,20}$/.test(c) && q) m[c] = (m[c] || 0) + q;
+      }
+    });
+  } catch (e) {}
+  return out;
 }
 
 function getSession_(id) {
@@ -307,10 +370,16 @@ function getSession_(id) {
   var issues = listIssues_().filter(function (x) { return String(x['單號']) === String(id); });
   var out = { session: s, sheets: sheets, issues: issues };
   if (s['類型'] === '盤點') {
-    var bd = breakdown_(s['地點'], id);
-    out.breakdown = bd.items; out.lastCount = bd.lastCount;
-    out.book = {};
-    Object.keys(bd.items).forEach(function (c) { if (bd.items[c].exp) out.book[c] = bd.items[c].exp; });
+    var bd = breakdown_(s['地點'], id), P0 = {};
+    loadProducts_().forEach(function (p) { P0[p.c] = p; });
+    var ok = inCountScope_(s, P0);
+    out.breakdown = {}; out.lastCount = bd.lastCount; out.book = {};
+    Object.keys(bd.items).forEach(function (c) { if (!ok(c)) return; out.breakdown[c] = bd.items[c]; if (bd.items[c].exp) out.book[c] = bd.items[c].exp; });
+    if (s['模式'] === '期初') {
+      out.plan = {};
+      var pl = loadPlans_()[s['地點']] || {};
+      Object.keys(pl).forEach(function (c) { if (ok(c)) out.plan[c] = pl[c]; });
+    }
   } else if (s['類型'] === '調撥' || s['類型'] === '退貨') {
     // 出貨地點的帳面數（不含這張單），用來提醒「數量超過帳面」
     var b2 = breakdown_(s['地點'], id).items;
@@ -340,7 +409,9 @@ function saveSession_(s) {
   if (idx >= 0 && data[idx][10] === '已確認') throw new Error('這張單已確認入帳，請先重新開啟');
   var row = [s.id, TYPE_LABEL[s.type] || s.type, s.date || '', s.poDate || '', s.location || '', s.to || '', s.vendor || '', s.memo || '',
     s.createdBy || '', s.createdAt || nowIso_(), idx >= 0 ? data[idx][10] : '進行中', idx >= 0 ? data[idx][11] : '', idx >= 0 ? data[idx][12] : '', nowIso_(),
-    idx >= 0 ? data[idx][14] : '', idx >= 0 ? data[idx][15] : ''];
+    idx >= 0 ? data[idx][14] : '', idx >= 0 ? data[idx][15] : '',
+    s.scope != null ? String(s.scope) : (idx >= 0 ? data[idx][16] : ''), s.mode != null ? String(s.mode) : (idx >= 0 ? data[idx][17] : '')];
+  ensureHeader_('sessions');
   if (idx >= 0) sh.getRange(idx + 2, 1, 1, row.length).setValues([row]);
   else sh.appendRow(row);
   log_(idx >= 0 ? '修改作業單' : '建立作業單', s.id, [row[1], row[4], row[5] ? '→' + row[5] : '', row[6], row[2]].filter(String).join(' '));
@@ -356,7 +427,7 @@ function saveSheet_(b) {
   var t = nowIso_(), rows = [];
   Object.keys(b.counts || {}).forEach(function (code) {
     var q = Number(b.counts[code] || 0);
-    if (q || b.zone === '複盤' || b.zone === '更正') rows.push([b.key, b.sessionId, b.zone || '', b.person || '', b.device || '', code, q, t]);
+    if (q || b.zone === '複盤' || b.zone === '更正' || b.zone === '樣品') rows.push([b.key, b.sessionId, b.zone || '', b.person || '', b.device || '', code, q, t]);
   });
   if (b.zone === '更正') logFixes_(b);
   replaceRows_('scans', function (r) { return String(r[0]) !== String(b.key); }, rows, 6);
@@ -412,6 +483,10 @@ function saveIssue_(x) {
   if (idx >= 0) sh.getRange(idx + 2, 1, 1, row.length).setValues([row]);
   else { sh.appendRow(row); sh.getRange(sh.getLastRow(), 6).setNumberFormat('@').setValue(row[5]); }
   if (idx < 0) log_('回報異常', row[2], row[6] + '：' + row[7] + ' ' + row[8] + ' 件' + (row[9] ? '（' + row[9] + '）' : ''));
+  if (idx < 0 && row[9] !== AUTO_NOTE_ && String(row[7]).indexOf('數量') !== 0) {
+    try { notify_('回報異常', row[4] + '｜' + row[7] + '｜' + row[6], ['單號：' + row[2], '地點：' + row[3], '廠商：' + row[4], '品項：' + row[6] + '（' + row[5] + '）',
+      '問題：' + row[7] + ' ' + row[8] + ' 件', row[9] ? '說明：' + row[9] : '', row[14] ? '照片：' + row[14] : '', '回報人：' + row[10]]); } catch (e) {}
+  }
   else if (x.status && x.status !== old['處理狀態']) log_('異常' + (x.status === '已撤回' ? '撤回' : '狀態改為「' + x.status + '」'), row[2], row[6] + '：' + row[7]);
   refreshIssueSummary_();
   return {};
@@ -489,7 +564,8 @@ function authorizePhotos() {
   var step = function (name, fn) { var t0 = Date.now(); console.log('開始：' + name); var r = fn(); console.log('完成：' + name + '（' + (Date.now() - t0) + 'ms）'); return r; };
   step('異常回報照片欄', ensureIssuePhotoHeader_);
   step('盤點紀錄、作業單欄位', function () { ensureHeader_('counts'); ensureHeader_('sessions'); });
-  step('新分頁', function () { ['receipts', 'docs', 'log', 'issueSum', 'variances'].forEach(function (k) { sheet_(k); }); });
+  step('新分頁', function () { ['receipts', 'docs', 'log', 'issueSum', 'variances', 'samples', 'notifyQueue'].forEach(function (k) { sheet_(k); }); });
+  step('通知設定與每日彙整排程', setupNotifications);
   var f = step('照片資料夾', photoFolder_);
   var d = step('驗收單資料夾', docsFolder_);
   step('Google 文件授權', function () { var tmp = DocumentApp.create('授權測試（可刪除）'); DriveApp.getFileById(tmp.getId()).setTrashed(true); });
@@ -507,7 +583,8 @@ function rebuildIssueSummary() {
 
 /* ============ 入帳（確認完成） ============ */
 
-function finalize_(id, person, reasons) {
+function finalize_(id, person, reasons, opts) {
+  opts = opts || {};
   var data = rows_('sessions'), idx = -1;
   for (var i = 0; i < data.length; i++) if (String(data[i][0]) === String(id)) { idx = i; break; }
   if (idx < 0) throw new Error('找不到這張單');
@@ -515,6 +592,15 @@ function finalize_(id, person, reasons) {
   if (s['狀態'] === '已確認') return { already: true };
 
   var ST = sessionTotals_(id), totals = ST.totals;
+  // 同一家廠商有更早、還沒入帳的驗收單：先處理那張，避免應收算錯、把整批標成未到貨
+  if (s['類型'] === '驗收') {
+    data.forEach(function (r) {
+      var o = obj_('sessions', r);
+      if (String(o['單號']) === String(id) || o['類型'] !== '驗收' || o['廠商'] !== s['廠商'] || o['狀態'] === '已確認') return;
+      if (String(o['建立時間']) < String(s['建立時間']))
+        throw new Error(s['廠商'] + ' 還有一張 ' + day_(o['作業日期']) + ' 的驗收單（' + o['單號'] + '）沒有確認入帳。請先把那張入帳（沒到的品項填 0），再入帳這張補寄單。');
+    });
+  }
 
   var P = {};
   loadProducts_().forEach(function (p) { P[p.c] = p; });
@@ -531,12 +617,14 @@ function finalize_(id, person, reasons) {
     // 調撥分兩段：這裡只從出貨地點扣除，貨品「在途」，目的地收貨確認後才加到目的地
     Object.keys(totals).forEach(function (c) { add('調撥出', s['地點'], c, -totals[c]); });
   } else if (type === '盤點') {
-    var bd = breakdown_(s['地點'], id).items;
+    var opening = s['模式'] === '期初';
+    if (opening && String(s['地點']) === 'CY') throw new Error('CY 不做期初點收，請改用一般盤點');
+    var bd = breakdown_(s['地點'], id).items, inScope = inCountScope_(s, P);
     var codes = {};
-    Object.keys(bd).forEach(function (c) { codes[c] = 1; });
-    Object.keys(totals).forEach(function (c) { codes[c] = 1; });
+    Object.keys(bd).forEach(function (c) { if (inScope(c)) codes[c] = 1; });
+    Object.keys(totals).forEach(function (c) { if (inScope(c)) codes[c] = 1; });
     var cr = [], missing = [], vr = [];
-    Object.keys(codes).forEach(function (c) {
+    if (!opening) Object.keys(codes).forEach(function (c) {
       var x = bd[c] || { open: 0, recv: 0, tin: 0, tout: 0, ret: 0, sales: 0, exp: 0 };
       var b = Number(x.exp || 0), n = Number(totals[c] || 0), d = n - b;
       if (d && !String(reasons[c] || '').trim()) missing.push((P[c] || {}).n || c);
@@ -545,10 +633,13 @@ function finalize_(id, person, reasons) {
     Object.keys(codes).forEach(function (c) {
       var x = bd[c] || { open: 0, recv: 0, tin: 0, tout: 0, ret: 0, sales: 0, exp: 0 };
       var b = Number(x.exp || 0), n = Number(totals[c] || 0), d = n - b, p = P[c] || {};
-      var why = d ? String(reasons[c] || '').trim() : '', rcq = c in ST.recount ? ST.recount[c] : '', rcb = ST.recountBy[c] || '';
+      var why = opening ? '期初點收' : d ? String(reasons[c] || '').trim() : '', rcq = c in ST.recount ? ST.recount[c] : '', rcb = ST.recountBy[c] || '';
       if (b || n || x.open || x.recv || x.tin || x.tout || x.ret || x.sales)
         cr.push([id, date, s['地點'], c, p.n || '', b, n, d, person || '', t, x.open, x.recv, x.tin, x.tout, x.ret, x.sales, why, ST.people[c] || '', rcq, rcb]);
-      if (d) {
+      if (d && opening) {
+        // 期初點收：店內實際可販售數就是期初庫存，差額從 CY 帳上轉過來（樣品另記，不算庫存）
+        add('期初', s['地點'], c, d); add('期初', 'CY', c, -d);
+      } else if (d) {
         add('盤差', s['地點'], c, d);
         var cost = Number(p.pc || 0), consign = p.t === '寄售';
         var how = d > 0 ? '多出：待查明' : consign ? '寄售：依進貨單價付給廠商' : '買斷：認列存貨損失';
@@ -561,6 +652,18 @@ function finalize_(id, person, reasons) {
       csh.getRange(cs, 4, cr.length, 1).setNumberFormat('@');
       csh.getRange(cs, 1, cr.length, cr[0].length).setValues(cr);
     }
+    if (opening) {
+      var sr = [];
+      Object.keys(ST.samples).forEach(function (c) {
+        var q = ST.samples[c], p = P[c] || {};
+        if (q && inScope(c)) sr.push([id, date, s['地點'], p.b || '', p.v || '', c, p.n || '', q, ST.samplesBy[c] || '', t]);
+      });
+      if (sr.length) {
+        var ssh = sheet_('samples'), sstart = ssh.getLastRow() + 1;
+        ssh.getRange(sstart, 6, sr.length, 1).setNumberFormat('@');
+        ssh.getRange(sstart, 1, sr.length, sr[0].length).setValues(sr);
+      }
+    }
     if (vr.length) {
       ensureHeader_('variances');
       var vsh = sheet_('variances'), vs = vsh.getLastRow() + 1;
@@ -569,7 +672,8 @@ function finalize_(id, person, reasons) {
     }
   }
   var receipt = null, autoN = 0;
-  if (type === '驗收') { autoN = autoQtyIssues_(id, s, totals, P, person); receipt = receiptRows_(id, s, totals, P, person, t); }
+  var scope = receiveScope_(s, totals, opts);
+  if (type === '驗收') { autoN = autoQtyIssues_(id, s, totals, P, person, scope); receipt = receiptRows_(id, s, totals, P, person, t, scope); }
   if (out.length) {
     var lsh = sheet_('ledger'), ls = lsh.getLastRow() + 1;
     lsh.getRange(ls, 5, out.length, 1).setNumberFormat('@');
@@ -577,6 +681,11 @@ function finalize_(id, person, reasons) {
   }
   var sh = sheet_('sessions');
   sh.getRange(idx + 2, 11, 1, 4).setValues([['已確認', person || '', t, t]]);
+  if (scope && opts.onlyCounted) {
+    // 只入帳有點到的品項：記住範圍，之後重新產生驗收單時也照這個範圍
+    ensureHeader_('sessions');
+    sh.getRange(idx + 2, 17, 1, 2).setValues([[Object.keys(scope).join(','), s['模式'] || '只入帳已點']]);
+  }
   var res = { written: out.length, autoIssues: autoN };
   if (type === '退貨' && out.length) {
     try { res.doc = makeReturnPdf_(id, s, totals, P, person, t); }
@@ -596,7 +705,17 @@ function finalize_(id, person, reasons) {
     try { res.doc = makeReceiptPdf_(id, s, receipt, person, t); }
     catch (e) { res.docError = '驗收單 PDF 沒有產生：' + (e && e.message || e); }
   }
+  try { notifyFinalize_(id, s, type, res, receipt, vr, person, P, totals); } catch (e) {}
   return res;
+}
+
+// 驗收的範圍：補寄單只看單上列的品項；「只入帳有點到的品項」只看有數量的品項；其餘＝這家廠商全部
+function receiveScope_(s, totals, opts) {
+  if (s['類型'] !== '驗收') return null;
+  if (opts && opts.onlyCounted) { var m = {}; Object.keys(totals).forEach(function (c) { m[c] = 1; }); return m; }
+  var list = scopeList_(s);
+  if (!list.length) return null;
+  var m2 = {}; list.forEach(function (c) { m2[c] = 1; }); return m2;
 }
 
 function reopen_(id) {
@@ -635,7 +754,7 @@ function deleteSession_(id) {
 var AUTO_NOTE_ = '確認入帳時自動標示';
 
 // 確認入帳時：數量和進貨單不同、但沒人回報的品項，自動建立異常（沒掃到＝未到貨）
-function autoQtyIssues_(id, s, totals, P, person) {
+function autoQtyIssues_(id, s, totals, P, person, scope) {
   var before = receivedTotals_(), have = {};
   var n = 0, now = nowIso_();
   // 之前驗收單自動標示的「未到貨／短少」，這次補到齊了就自動結案
@@ -655,7 +774,7 @@ function autoQtyIssues_(id, s, totals, P, person) {
   });
   Object.keys(P).forEach(function (c) {
     var p = P[c];
-    if (p.v !== s['廠商'] || have[c]) return;
+    if (p.v !== s['廠商'] || have[c] || (scope && !scope[c])) return;
     var ordered = Math.max(0, (p.q || 0) - (before[c] || 0)), got = totals[c] || 0;
     if (got === ordered) return;
     var kind = got === 0 ? '未到貨' : got < ordered ? '數量短少' : '數量超收';
@@ -700,7 +819,7 @@ function sessionIssues_(id) {
   return by;
 }
 
-function receiptRows_(id, s, totals, P, person, t) {
+function receiptRows_(id, s, totals, P, person, t, scope) {
   var before = receivedTotals_(id), issues = sessionIssues_(id), vendor = s['廠商'];
   var who = {};
   rows_('scans').forEach(function (r) { if (String(r[1]) === String(id) && r[3]) who[r[3]] = 1; });
@@ -708,7 +827,7 @@ function receiptRows_(id, s, totals, P, person, t) {
   var codes = [];
   Object.keys(P).forEach(function (c) {
     var p = P[c];
-    if (p.v !== vendor) return;
+    if (p.v !== vendor || (scope && !scope[c] && !totals[c])) return;
     var ordered = Math.max(0, (p.q || 0) - (before[c] || 0));
     if (ordered || totals[c]) codes.push(c);
   });
@@ -758,7 +877,7 @@ function refreshReceipt_(id) {
   var P = {};
   loadProducts_().forEach(function (p) { P[p.c] = p; });
   var person = s['確認人'] || '', t = s['確認時間'] || nowIso_();
-  var receipt = receiptRows_(id, s, totals, P, person, t);
+  var receipt = receiptRows_(id, s, totals, P, person, t, receiveScope_(s, totals, {}));
   replaceRows_('receipts', function (r) { return String(r[0]) !== String(id); }, receipt.rows, 5);
   rows_('docs').forEach(function (r) {
     if (String(r[0]) === String(id)) { try { DriveApp.getFileById(String(r[4])).setTrashed(true); } catch (e) {} }
@@ -955,6 +1074,95 @@ function makeVariancePdf_(id, s, vr, person, t) {
   return { name: name + '.pdf', url: url };
 }
 
+/* ============ 通知信 ============ */
+
+// 建立「通知設定」分頁（已存在就只補缺少的事件，不動你填的內容）與每天 18:00 的彙整排程
+function setupNotifications() {
+  var sh = sheet_('notify');
+  var have = {};
+  rows_('notify').forEach(function (r) { have[String(r[1])] = 1; });
+  NOTIFY_EVENTS_.forEach(function (e) {
+    if (have[e[0]]) return;
+    sh.appendRow([false, e[0], '', e[1], e[2]]);
+  });
+  var n = sh.getLastRow();
+  if (n > 1) {
+    try { sh.getRange(2, 1, n - 1, 1).insertCheckboxes(); } catch (e) {}
+    try {
+      var rule = SpreadsheetApp.newDataValidation().requireValueInList(['即時', '每日彙整'], true).build();
+      sh.getRange(2, 4, n - 1, 1).setDataValidation(rule);
+    } catch (e) {}
+  }
+  try { sh.setColumnWidth(2, 140); sh.setColumnWidth(3, 320); sh.setColumnWidth(5, 380); } catch (e) {}
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'dailyDigest') ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('dailyDigest').timeBased().everyDays(1).atHour(18).inTimezone('Asia/Taipei').create();
+  try { MailApp.getRemainingDailyQuota(); } catch (e) {}
+  return '通知設定完成：到「通知設定」分頁勾選啟用、填收件人。';
+}
+
+function notifyRules_() {
+  var m = {};
+  rows_('notify').forEach(function (r) {
+    var on = r[0] === true || String(r[0]).toUpperCase() === 'TRUE';
+    var to = String(r[2] || '').split(/[,，;；\s]+/).map(function (x) { return x.trim(); }).filter(function (x) { return x.indexOf('@') > 0; });
+    m[String(r[1])] = { on: on && to.length > 0, to: to.join(','), mode: String(r[3] || '即時') };
+  });
+  return m;
+}
+
+// 依設定寄信：沒勾啟用或沒填收件人就不寄；「每日彙整」先放進佇列，18:00 一起寄
+function notify_(event, subject, lines) {
+  var rule = notifyRules_()[event];
+  if (!rule || !rule.on) return false;
+  var body = lines.filter(function (x) { return x !== '' && x != null; }).join('\n');
+  if (rule.mode === '每日彙整') { sheet_('notifyQueue').appendRow([nowIso_(), event, subject, body]); return true; }
+  MailApp.sendEmail({ to: rule.to, subject: '[棲蘭明池點收盤點] ' + event + '：' + subject, body: body + '\n\n— 點收盤點工具自動通知。要調整通知，請到試算表「通知設定」分頁。' });
+  return true;
+}
+
+// 每天 18:00：寄出佇列裡的「每日彙整」通知，並檢查逾期未入帳的驗收單、在途太久的調撥
+function dailyDigest() {
+  var rules = notifyRules_(), now = new Date(), items = {};
+  var push = function (ev, subject, body) { (items[ev] = items[ev] || []).push('■ ' + subject + (body ? '\n' + body : '')); };
+  rows_('notifyQueue').forEach(function (r) { push(String(r[1]), String(r[2]), String(r[3])); });
+  var age = function (v) { var d = v instanceof Date ? v : new Date(String(v).replace(' ', 'T') + '+08:00'); return isNaN(d) ? 0 : (now - d) / 864e5; };
+  var tinIds = transferInIds_();
+  rows_('sessions').forEach(function (r) {
+    var o = sessionObj_(r, tinIds);
+    if (o['類型'] === '驗收' && o['狀態'] !== '已確認' && age(o['建立時間']) >= 2)
+      push('驗收單逾期未入帳', o['廠商'] + ' ' + day_(o['作業日期']) + '（' + o['單號'] + '）', '建立人：' + o['建立人'] + '，已 ' + Math.floor(age(o['建立時間'])) + ' 天沒有確認入帳');
+    if (o['類型'] === '調撥' && o['狀態'] === '已確認' && !o['收貨時間'] && age(o['確認時間']) >= 3)
+      push('調撥在途未收貨', o['地點'] + ' → ' + o['目的地'] + '（' + o['單號'] + '）', '出貨：' + String(o['確認時間']).replace('T', ' ').slice(0, 16) + '，目的地還沒確認收貨');
+  });
+  var sent = 0;
+  Object.keys(items).forEach(function (ev) {
+    var rule = rules[ev];
+    if (!rule || !rule.on) return;
+    MailApp.sendEmail({ to: rule.to, subject: '[棲蘭明池點收盤點] 每日彙整｜' + ev + '（' + items[ev].length + ' 筆）',
+      body: items[ev].join('\n\n') + '\n\n— 點收盤點工具每日 18:00 彙整。要調整通知，請到試算表「通知設定」分頁。' });
+    sent++;
+  });
+  var q = sheet_('notifyQueue');
+  if (q.getLastRow() > 1) q.getRange(2, 1, q.getLastRow() - 1, HEADERS.notifyQueue.length).clearContent();
+  return sent;
+}
+
+function notifyFinalize_(id, s, type, res, receipt, vr, person, P, totals) {
+  var head = ['單號：' + id, '地點：' + s['地點'] + (s['目的地'] ? ' → ' + s['目的地'] : ''), s['廠商'] ? '廠商：' + s['廠商'] : '', '確認人：' + (person || ''), res.doc ? 'PDF：' + res.doc.url : ''];
+  if (type === '驗收') {
+    var diffs = (receipt ? receipt.rows : []).filter(function (r) { return r[9]; }).map(function (r) { return '・' + r[5] + '：應收 ' + r[7] + '、實收 ' + r[8]; });
+    notify_('驗收入帳', s['廠商'] + ' ' + day_(s['作業日期']), head.concat(['實收 ' + (receipt ? receipt.sum.recQty : 0) + ' 件' + (diffs.length ? '，' + diffs.length + ' 項數量不符：' : '，數量全部相符')], diffs.slice(0, 30)));
+    if (res.autoIssues) notify_('自動標示未到貨', s['廠商'] + ' ' + res.autoIssues + ' 項', head.concat(['確認入帳時有 ' + res.autoIssues + ' 項數量和進貨單不同，已自動建立異常：'], diffs.slice(0, 30), ['請到工具的「異常清單」確認是真的沒到，還是漏點。']));
+  } else if (type === '盤點') {
+    var lines = (vr || []).map(function (r) { return '・' + r[5] + '：帳面 ' + r[7] + '、實盤 ' + r[8] + '（' + r[13] + '）'; });
+    notify_('盤點結案', s['地點'] + (s['模式'] === '期初' ? ' 期初點收' : '') + (scopeList_(s).length ? '（' + scopeList_(s).join('、') + '）' : ''),
+      head.concat([lines.length ? lines.length + ' 項有差異：' : '沒有差異'], lines.slice(0, 40)));
+  } else if (type === '退貨') {
+    var n = 0; Object.keys(totals).forEach(function (c) { n += totals[c]; });
+    notify_('退貨入帳', s['廠商'] + ' ' + n + ' 件', head);
+  }
+}
+
 function styleTable_(tb, size, header) {
   tb.setBorderColor('#999999');
   for (var r = 0; r < tb.getNumRows(); r++) {
@@ -971,18 +1179,20 @@ function styleTable_(tb, size, header) {
 // 盤點拆解：上次盤點之後，這個地點每個品項的進出
 // 應有 = 上次盤點 + 進貨 + 調入 − 調出 − 退貨 − POS 銷售
 function breakdown_(loc, excludeId) {
-  var last = null;
+  // 每個品項各自以「最後一次盤點到它」的時間為起點（支援只盤部分品牌的輪流盤點）
+  var last = null, lastBy = {};
   rows_('counts').forEach(function (r) {
     if (String(r[2]) !== String(loc) || String(r[0]) === String(excludeId)) return;
-    var ct = r[9] instanceof Date ? iso_(r[9]) : String(r[9]);
-    if (!last || ct > last.time) last = { id: String(r[0]), time: ct, date: day_(r[1]) };
+    var ct = r[9] instanceof Date ? iso_(r[9]) : String(r[9]), c = String(r[3]), it = { id: String(r[0]), time: ct, date: day_(r[1]) };
+    if (!last || ct > last.time) last = it;
+    if (!lastBy[c] || ct > lastBy[c].time) lastBy[c] = it;
   });
   var m = {};
   var get = function (c) { return m[c] = m[c] || { open: 0, recv: 0, tin: 0, tout: 0, ret: 0, sales: 0, exp: 0 }; };
   rows_('ledger').forEach(function (r) {
     if (String(r[3]) !== String(loc) || String(r[0]) === String(excludeId)) return;
-    var c = String(r[4]), q = Number(r[7] || 0), wt = r[9] instanceof Date ? iso_(r[9]) : String(r[9]), x = get(c);
-    if (last && wt <= last.time) { x.open += q; return; }
+    var c = String(r[4]), q = Number(r[7] || 0), wt = r[9] instanceof Date ? iso_(r[9]) : String(r[9]), x = get(c), lc = lastBy[c];
+    if (lc && wt <= lc.time) { x.open += q; return; }
     var ty = r[2];
     if (ty === '驗收') x.recv += q; else if (ty === '調撥入') x.tin += q; else if (ty === '調撥出') x.tout += -q;
     else if (ty === '退貨') x.ret += -q; else x.open += q; // 盤差等其他調整
@@ -994,7 +1204,7 @@ function breakdown_(loc, excludeId) {
     sales.forEach(function (r) {
       if (String(r[1]).trim() !== String(loc)) return;
       var k = String(r[2]).trim(), c = byCode[k] || byBar[k] || byBar[k.replace(/^0+/, '')] || k, q = Number(r[3] || 0), x = get(c);
-      if (last && day_(r[0]) <= last.date) x.open -= q; else x.sales += q;
+      if (lastBy[c] && day_(r[0]) <= lastBy[c].date) x.open -= q; else x.sales += q;
     });
   }
   Object.keys(m).forEach(function (c) { var x = m[c]; x.exp = x.open + x.recv + x.tin - x.tout - x.ret - x.sales; });
